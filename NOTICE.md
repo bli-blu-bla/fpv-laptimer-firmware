@@ -20,6 +20,7 @@ Empfänger, der die FPV-Kanäle reihum misst.
   | 2026-10-26 | Befehle `NAME`, `NAME?` (Name des Boards im NVS) | `src/proto/commands.c` |
   | 2026-10-31 | Version ohne das „v“ des Tags (`v0.1.0` → `0.1.0`) | `CMakeLists.txt`, `version_check.py` |
   | 2026-11-02 | Befehl `TEMP` (auch `TEMP?`): Temperatur des Chips | `src/proto/commands.c`, `src/CMakeLists.txt` |
+  | 2026-12-11 | Vorgezogen aus neueren widscan58-Ständen, unverändert (Code von Bryan Mayland): `73aad76` volle Kanaleinstellung nur nach einer Kalibrierung, `fdda59a` Scanner gibt die CPU einmal pro Sekunde ab statt alle 20 ms, `e1366f4` + `6b4dfbf` Scan-Task startet als Letztes beim Booten | `src/main.c`, `src/radio/radio.h`, `src/radio/c5/radio_c5.c`, `src/radio/s3/radio_s3.c`, `src/scan/scanner.c`, `src/scan/scanner.h` |
 
 - Abgeleitet aus widscan58: `web/src/flasher.js` (aus `web/src/serial/flasher.ts`),
   `web/src/link.js` (Leseschleife aus `web/src/serial/device.ts`), `tools/stage_firmware.py`

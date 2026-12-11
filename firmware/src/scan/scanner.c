@@ -12,6 +12,7 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "freertos/timers.h"
 #include "frames.h"
 #include "link.h"
 #include "metrics.h"
@@ -30,6 +31,11 @@
  * shorter ones spin. A blocked wait wakes ~WAKE_US early and spins the rest. */
 #define THROTTLE_SLEEP_MIN_US 100
 #define THROTTLE_WAKE_US 30
+/* A scan that never blocks in the throttle (e.g. 4 LOs) still sleeps this
+ * long once per YIELD_US, so the tasks below it on the core get to run: the
+ * idle task (freeing deleted tasks) and the FreeRTOS timer task. */
+#define YIELD_US 1000000
+#define YIELD_SLEEP_US 100
 
 static SemaphoreHandle_t lock;
 static QueueHandle_t requests;
@@ -216,10 +222,6 @@ static void apply_config(void) {
         sp->spec_countdown = sp->cfg.spec_every;
         sp->spec_k = 0;
     }
-    _Static_assert(PROFILE_MAX_CHANNELS <= RADIO_PLAN_MAX_LOS, "plan LOs");
-    uint32_t los[RADIO_PLAN_MAX_LOS];
-    for (unsigned j = 0; j < sp->plan.nhops; j++) los[j] = sp->plan.hop[j].lo_khz;
-    radio_set_plan(los, sp->plan.nhops);
     sp->tuned_lo_khz = 0; /* settings below (recalibration mode) apply at the next tune */
     psd_set_fft((psd_fft_t)sp->cfg.fft_type);
     psd_release_unused();
@@ -674,12 +676,23 @@ static bool throttle_until(int64_t due) {
     return slept;
 }
 
+/* A short block on the throttle's timer: vTaskDelay(1) waited for the next
+ * tick, ~0.45 ms late in the rotation it landed in. */
+static void yield_lower(void) {
+    if (esp_timer_start_once(sp->throttle_timer, YIELD_SLEEP_US) == ESP_OK) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    else vTaskDelay(1);
+}
+
 static void scanner_task(void *arg) {
     (void)arg;
+    /* Until scanner_start. A notification, not vTaskSuspend: FreeRTOS is in
+     * IRAM, and suspend/resume would add ~550 B of it (CLAUDE.md, static RAM). */
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     apply_config();
     sp->window_start = esp_timer_get_time();
     sp->rotation_start = sp->window_start;
     int64_t last_yield = sp->window_start;
+    TaskHandle_t timer_task = xTimerGetTimerDaemonTaskHandle();
     for (;;) {
         if (dirty) apply_config();
         scan_request_t req;
@@ -701,6 +714,7 @@ static void scanner_task(void *arg) {
             continue;
         }
         do_hop();
+        bool lower_ready = false; /* a task below this one has work */
         if (++sp->hop >= sp->plan.nhops) {
             sp->hop = 0;
             sp->rotations++;
@@ -709,16 +723,21 @@ static void scanner_task(void *arg) {
              * lower the rate; a slow rotation starts the next one afresh. */
             uint32_t hz = sp->cfg.max_rotation_hz;
             int64_t due = sp->rotation_start + (hz ? 1000000 / hz : 0), end = esp_timer_get_time();
+            bool blocked = false;
             if (hz && end < due) {
-                if (throttle_until(due)) last_yield = due;
+                blocked = throttle_until(due);
+                if (blocked) last_yield = due;
                 sp->rotation_start = due;
             } else {
                 sp->rotation_start = end;
             }
+            /* Once per rotation: ~2 us, too much for every hop. */
+            lower_ready = !blocked && timer_task && eTaskGetState(timer_task) == eReady;
         }
-        /* Let lower-priority work on this core run occasionally. */
-        if (now - last_yield > 20000) {
-            vTaskDelay(1);
+        /* Let lower-priority work on this core run: once a second when the
+         * throttle hasn't blocked, at once when the timer task has work. */
+        if (lower_ready || now - last_yield > YIELD_US) {
+            yield_lower();
             last_yield = esp_timer_get_time();
         }
     }
@@ -738,9 +757,16 @@ esp_err_t scanner_init(void) {
     sp->cfg.profile = NULL; /* force a full apply */
     esp_err_t err = psd_init();
     if (err != ESP_OK) return err;
-    /* Core 0: the PHY and Wi-Fi driver live there. */
     const esp_timer_create_args_t ta = {.callback = throttle_wake, .name = "scan_throttle"};
     err = esp_timer_create(&ta, &sp->throttle_timer);
     if (err != ESP_OK) return err;
+    /* Core 0: the PHY and Wi-Fi driver live there. Created here, waiting
+     * for scanner_start: the stack's place in the heap sets the hop time
+     * (DSP ~0.45 ms slower with it allocated after the command task). */
     return xTaskCreatePinnedToCore(scanner_task, "scan", 8192, NULL, 4, &sp->task, 0) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+esp_err_t scanner_start(void) {
+    xTaskNotifyGive(sp->task);
+    return ESP_OK;
 }
